@@ -21,6 +21,101 @@ export async function fetchMarketBySlug(slug) {
   return market;
 }
 
+/**
+ * Extract official resolved outcome from Gamma market data.
+ * @param {object} market - Gamma API market object
+ * @returns {{outcome: "UP"|"DOWN"|null, resolved: boolean, outcomePrices?: Array}}
+ */
+function extractOfficialOutcome(market) {
+  if (!market) return { outcome: null, resolved: false };
+  
+  // Check if market is actually resolved (closed and has outcome)
+  const isClosed = market.closed === true || market.umaResolutionStatus === "resolved";
+  if (!isClosed) return { outcome: null, resolved: false };
+
+  try {
+    const outcomePrices = typeof market.outcomePrices === "string" 
+      ? JSON.parse(market.outcomePrices) 
+      : market.outcomePrices;
+    const outcomes = typeof market.outcomes === "string"
+      ? JSON.parse(market.outcomes)
+      : market.outcomes;
+
+    if (!Array.isArray(outcomePrices) || outcomePrices.length < 2) {
+      return { outcome: null, resolved: false };
+    }
+
+    // Find which outcome has price = 1 (the winner)
+    for (let i = 0; i < outcomePrices.length; i++) {
+      const price = Number(outcomePrices[i]);
+      if (price > 0.9) {
+        const label = (outcomes?.[i] || "").toLowerCase();
+        if (label === "up" || label === "yes") return { outcome: "UP", resolved: true, outcomePrices };
+        if (label === "down" || label === "no") return { outcome: "DOWN", resolved: true, outcomePrices };
+      }
+    }
+  } catch {
+    // JSON parse failed
+  }
+
+  // Fallback: check umaResolutionStatus + resolution field
+  if (market.umaResolutionStatus === "resolved") {
+    if (market.resolution === "Yes" || market.resolution === "yes") {
+      return { outcome: "UP", resolved: true };
+    }
+    if (market.resolution === "No" || market.resolution === "no") {
+      return { outcome: "DOWN", resolved: true };
+    }
+  }
+
+  return { outcome: null, resolved: false };
+}
+
+/**
+ * Fetch official resolved outcome for a market by slug.
+ * Returns cached result if available and recent.
+ * 
+ * @param {string} slug - Market slug
+ * @param {object} opts - Options
+ * @param {boolean} opts.forceRefresh - Force API call even if cached
+ * @returns {Promise<{outcome: "UP"|"DOWN"|null, resolved: boolean, source: string}>}
+ */
+const _outcomeCache = new Map();
+const OUTCOME_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+export async function fetchOfficialOutcome(slug, { forceRefresh = false } = {}) {
+  if (!slug) return { outcome: null, resolved: false, source: "no_slug" };
+
+  // Check cache
+  const cached = _outcomeCache.get(slug);
+  if (!forceRefresh && cached) {
+    const ageMs = Date.now() - cached.cachedAt;
+    if (ageMs < OUTCOME_CACHE_TTL_MS) {
+      return { ...cached.result, source: "cache" };
+    }
+  }
+
+  try {
+    const market = await fetchMarketBySlug(slug);
+    const result = extractOfficialOutcome(market);
+    
+    // Cache the result
+    _outcomeCache.set(slug, { result, cachedAt: Date.now() });
+    
+    return { ...result, source: "api" };
+  } catch (err) {
+    console.log(`[OUTCOME] Failed to fetch official outcome for ${slug}: ${err.message}`);
+    return { outcome: null, resolved: false, source: "error" };
+  }
+}
+
+/**
+ * Clear outcome cache (useful for testing)
+ */
+export function clearOutcomeCache() {
+  _outcomeCache.clear();
+}
+
 export async function fetchMarketsBySeriesSlug({ seriesSlug, limit = 50 }) {
   const url = new URL("/markets", CONFIG.gammaBaseUrl);
   url.searchParams.set("seriesSlug", seriesSlug);

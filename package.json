@@ -4,13 +4,31 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "test:strategies": "node scripts/test_strategies.js",
+    "test:backtest": "node scripts/test_backtest.js",
+    "test:meta": "node scripts/test_meta_controller.js",
+    "backtest:run": "node scripts/backtest_multistrat.js",
+    "backtest:quick": "node scripts/backtest_multistrat.js --maxMarkets 5",
+    "walkforward:run": "node scripts/walk_forward_multistrat.js",
+    "walkforward:quick": "node scripts/walk_forward_multistrat.js --trainDays 7 --testDays 3 --stepDays 3 --maxMarketsPerFold 5",
+    "test:walkforward": "node scripts/test_walk_forward.js",
+    "ui:server": "node server/index.js",
+    "ui:client": "npm --prefix ui run dev",
+    "ui:dev": "concurrently \"npm run ui:server\" \"npm run ui:client\""
   },
   "dependencies": {
+    "cors": "^2.8.6",
+    "express": "^5.2.1",
+    "morgan": "^1.10.1",
     "ethers": "^6.11.1",
     "https-proxy-agent": "^7.0.6",
     "socks-proxy-agent": "^8.0.5",
     "undici": "^6.21.3",
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.2.3",
+    "concurrently": "^9.2.1"
   }
 }

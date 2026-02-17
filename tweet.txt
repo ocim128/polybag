@@ -1,0 +1,55 @@
+I built a real-time 
+@Polymarket
+ BTC 15m trading assistant for every trader! (Absolutely FREE!)
+
+1. Overview
+
+Bitcoin Up or Down is a real-time terminal-based trading decision support bot designed for short-term (15-minute) Bitcoin directional markets, with a primary focus on Polymarket prediction markets.
+
+The bot aggregates:
+
+• Technical indicators (RSI, MACD, Heikin Ashi, VWAP)
+• Real time predict via TA in %
+• Order flow / delta metrics 
+• Price Difference to track impulse between Binance \ Polymarket prices
+• Real-time BTC price feeds 
+• Live Polymarket market prices and liquidity
+
+It outputs a human-readable terminal dashboard showing probabilistic bias, indicator states, and actionable pricing context relative to the prediction market strike price.
+
+The bot does not execute trades automatically. 
+It is an informational / decision-support system.
+
+One static screen. Updates live. Fast decisions. 
+
+2. Key Use Case
+
+• Decide UP vs DOWN positions on Polymarket BTC markets
+• Short-term momentum and mean-reversion analysis
+• Price-to-strike comparison with market-implied probabilities
+• Rapid decision-making under time pressure  
+
+3. Runtime Environment
+
+Node.js runtime
+Executed via: npm start
+
+4. Interface
+
+• Terminal / CLI UI
+• ANSI color-coded output
+• Fixed-width monospace formatting
+
+5. Timezone Handling
+
+• Market time: ET (US Eastern Time)
+• Session indicator shown at bottom 
+
+How to get it:
+RT + Like + Comment “Polymarket 15M BTC Assistant”
+I’ll send the setup instructions (open-source GitHub) in your DM. 
+
+Thanks! 
+I bet you'll like it :)
+cheers to 
+@zscdao

@@ -64,3 +64,20 @@ export function appendCsvRow(filePath, header, row) {
 
   fs.appendFileSync(filePath, `${line}\n`, "utf8");
 }
+
+/**
+ * Compute max drawdown from a series of bankroll values.
+ * @param {number[]} bankrollSeries
+ * @returns {number} – max drawdown as a fraction (0..1)
+ */
+export function computeMaxDrawdown(bankrollSeries) {
+  if (!bankrollSeries || bankrollSeries.length < 2) return 0;
+  let peak = bankrollSeries[0];
+  let maxDd = 0;
+  for (const b of bankrollSeries) {
+    if (b > peak) peak = b;
+    const dd = peak > 0 ? (peak - b) / peak : 0;
+    if (dd > maxDd) maxDd = dd;
+  }
+  return maxDd;
+}

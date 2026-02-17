@@ -10,6 +10,25 @@ It combines:
 - Short-term TA snapshot (Heiken Ashi, RSI, MACD, VWAP, Delta 1/3m)
 - A simple live **Predict (LONG/SHORT %)** derived from the assistant’s current TA scoring
 
+## Web UI Dashboard
+
+The project includes a stunning localhost dashboard for managing backtests and viewing reports.
+
+### Launching the UI
+```powershell
+npm run ui:dev
+```
+- **Backend:** `http://localhost:3000`
+- **Frontend:** `http://localhost:3001`
+
+### Features
+- **Job Runner:** Launch Backtests and Walk-Forward analysis with custom params.
+- **Live Logs:** Stream stdout/stderr directly to the browser.
+- **Report Browser:** Browse historical runs and view interactive charts (PnL, ROI).
+- **Strategy Leaderboards:** Compare strategy performance at a glance.
+
+*Note: CLI workflows remain fully functional and untouched. The UI is a wrapper around the existing scripts.*
+
 ## Requirements
 
 - Node.js **18+** (https://nodejs.org/en)
@@ -196,8 +215,268 @@ npm start
 - If the console looks like it “spams” lines:
   - The renderer uses `readline.cursorTo` + `clearScreenDown` for a stable, static screen, but some terminals may still behave differently.
 
+## Multi-Strategy Champion-Challenger Framework
+
+The bot includes a **shadow-only** champion-challenger system for testing strategy variants against the baseline without placing real orders.
+
+### How It Works
+
+- **v1_baseline (Champion):** The original `executionAwareScore` pipeline — log-normal fair value, adaptive vol, friction-adjusted mispricing, Kelly sizing. Zero logic changes.
+- **v2_aggressive (Challenger):** Identical pipeline but with a lower friction threshold (2% vs 4%) and half-Kelly sizing (50% vs 25%). Tests whether capturing more marginal edges is net-positive.
+- **v3_momentum_confirmed (Challenger):** Trades only when RSI slope, MACD histogram, and order book imbalance all confirm the fair-value edge direction. Stricter gamma protection (4 min cutoff), no lag-arb entries, quarter-Kelly capped at 1.5% bankroll.
+- **v4_contrarian_reversion (Challenger):** Fades overpricing in STABLE regime only. When `marketUp − fairUp ≥ 6%`, buys DOWN; when `marketDown − fairDown ≥ 6%`, buys UP. Requires neutral order flow (imbalance 0.35–0.65) and friction-adjusted net edge ≥ 4%. No lag-arb, 1/8 Kelly capped at 1% bankroll.
+- All strategies run on the **same market snapshot** each cycle, each maintaining **independent** shadow trades, bankroll, and audit logs.
+
+### Enable Strategies
+
+```powershell
+# Enable all strategies for shadow testing
+$env:STRATEGY_ENABLED = "v1_baseline,v2_aggressive,v3_momentum_confirmed,v4_contrarian_reversion"
+$env:STRATEGY_ACTIVE = "v1_baseline"     # shown on main display
+$env:SHADOW_MODE = "true"
+npm start
+```
+
+### Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `STRATEGY_ENABLED` | `v1_baseline` | Comma-separated strategy IDs to enable |
+| `STRATEGY_ACTIVE` | `v1_baseline` | Strategy shown on main terminal display |
+| `STRATEGY_REPORT_INTERVAL` | `5` | Generate combined report every N cycles |
+| `SHADOW_BANKROLL` | `1000` | Starting bankroll for each strategy (USD) |
+
+### File Layout (per strategy)
+
+```
+logs/
+├── shadow_trades.json           # legacy (backward compatible)
+├── decision_audit.jsonl         # legacy (backward compatible)
+├── shadow_trades_v1_baseline.json
+├── shadow_summary_v1_baseline.json
+├── decision_audit_v1_baseline.jsonl
+├── shadow_trades_v2_aggressive.json
+├── shadow_summary_v2_aggressive.json
+├── decision_audit_v2_aggressive.jsonl
+├── shadow_trades_v3_momentum_confirmed.json
+├── shadow_summary_v3_momentum_confirmed.json
+├── decision_audit_v3_momentum_confirmed.jsonl
+├── shadow_trades_v4_contrarian_reversion.json
+├── shadow_summary_v4_contrarian_reversion.json
+├── decision_audit_v4_contrarian_reversion.jsonl
+└── strategy_report.json         # combined leaderboard
+```
+
+### Live Monitor (with strategy support)
+
+```powershell
+# Monitor active strategy (auto-detected)
+.\scripts\live_monitor.ps1
+
+# Monitor a specific strategy
+.\scripts\live_monitor.ps1 -StrategyId v2_aggressive
+```
+
+The monitor shows:
+- Strategy ID and per-strategy cumulative PnL
+- Open positions grouped by strategy
+- Strategy leaderboard (PnL, ROI, max drawdown, Sharpe, win rate)
+
+### Creating a Custom Challenger
+
+1. Create `src/engines/strategies/v3_mychallenger.js`
+2. Extend the `Strategy` class and implement `evaluate(snapshot)`
+3. Register in `src/index.js` (add to `allStrategies` array)
+4. Add to `STRATEGY_ENABLED` env var
+
+```javascript
+import { Strategy } from "../strategy_interface.js";
+
+export class V3MyChallengerStrategy extends Strategy {
+    constructor() {
+        super({ id: "v3_mychallenger", name: "My Challenger", description: "..." });
+    }
+    evaluate(snapshot) {
+        // Your scoring logic here — must return same shape as executionAwareScore()
+    }
+}
+```
+
+### Tests
+
+```powershell
+npm run test:strategies
+```
+
+Tests cover:
+- No duplicate entry in same market per strategy
+- Independent bankroll accounting across strategies
+- Settlement correctness per strategy
+- Strategy registry and interface contracts
+- Migration-safe file naming
+
+## Historical Multi-Strategy Backtest
+
+Replay closed BTC 15m markets through all strategies with strict no-lookahead guarantees and independent bankroll tracking.
+
+### Quick Start
+
+```powershell
+# Smoke test (5 markets, rolling last 14 days)
+npm run backtest:quick
+
+# Full backtest with custom range
+npm run backtest:run -- --from 2025-09-01 --to 2025-09-15 --maxMarkets 50
+
+# Custom strategies, seed, and bet cap
+node scripts/backtest_multistrat.js --from 2025-09-01 --to 2025-09-15 --include v1_baseline,v3_momentum_confirmed --bankroll 500 --seed 123 --maxBetPct 5
+
+# Bypass cached data (fresh API fetch)
+node scripts/backtest_multistrat.js --maxMarkets 10 --refreshCache
+```
+
+### CLI Arguments
+
+| Argument | Default | Description |
+|---|---|---|
+| `--from` | 14 days ago | Start date (YYYY-MM-DD) |
+| `--to` | today | End date (YYYY-MM-DD) |
+| `--maxMarkets` | 50 | Maximum markets to replay |
+| `--seriesId` | 10192 | Polymarket series ID |
+| `--include` | all 4 strategies | Comma-separated strategy IDs |
+| `--bankroll` | 1000 | Initial bankroll per strategy ($) |
+| `--seed` | 42 | RNG seed for reproducibility |
+| `--maxBetPct` | disabled | Max bet as % of bankroll (e.g. `5` = 5%). Off by default: strategy sizing is honored directly. |
+| `--refreshCache` | false | Bypass cache reads, force fresh API fetch |
+
+### Output Files
+
+Each run creates `logs/backtest/<run_id>/` with:
+
+```
+logs/backtest/2026-02-16T11-44-21_k85w/
+├── run_config.json                      # CLI args and run metadata
+├── report.json                          # Full metrics + data quality section
+├── leaderboard.csv                      # Strategy comparison table
+├── trades_v1_baseline.csv               # Per-trade log (with friction detail)
+├── trades_v2_aggressive.csv
+├── trades_v3_momentum_confirmed.csv
+└── trades_v4_contrarian_reversion.csv
+```
+
+### Metrics Per Strategy
+
+- Total PnL, ROI, Win Rate, Trade Count
+- Max Drawdown (peak-to-trough)
+- Sharpe-like ratio (annualized)
+- Profit Factor (gross profit / gross loss)
+- Avg PnL per trade, Total friction paid
+- Regime breakdown (SPIKE vs STABLE)
+- Time-left breakdown (EARLY / MID / LATE)
+
+### Data Quality Levels
+
+The backtest uses a probability proxy to approximate historical market prices. It also attempts to fetch historical CLOB price data when available.
+
+| Level | Description |
+|---|---|
+| **exact** | Requires historical probabilities AND historical orderbooks. Currently rare/impossible as orderbooks are synthetic. |
+| **hybrid** | Probabilities are historical (from CLOB), but orderbooks are synthetic (estimated friction). High directional confidence, but friction is modeled. |
+| **approx** | Probabilities are modeled (proxy), orderbooks are synthetic. Use for directional estimates only. |
+
+**Important:** The proxy model is **completely independent** of the strategy's own `fairValueProbability()` function. It uses a separate realized-vol + normal-CDF calculation to avoid circular scoring bias.
+
+### Friction Model
+
+Execution friction is computed per-trade from the **entered side's orderbook**:
+- `executedFrictionPct` = half-spread / mid-price of the entered side
+- `executedFrictionUsd` = frictionPct × betSize
+- Stored per trade and used consistently in settlement PnL
+
+This ensures v4 (contrarian reversion) gets correctly side-specific friction, not the default side's friction from `result.mispricing`.
+
+### Backtest Tests
+
+```powershell
+npm run test:backtest
+```
+
+Tests cover (58+ assertions):
+- No-lookahead invariant (candle data doesn't leak future)
+- Independent bankroll per strategy
+- Deterministic results with fixed `--seed`
+- Settlement correctness against resolved outcome
+- Max drawdown computation
+- **No circular dependency** (proxy doesn't import strategy scoring)
+- **Side-specific friction** (regression test for v4-like side mismatch)
+- **maxBetPct off by default**, applied when set
+- **Empty-cache refresh** path (no sticky-empty failures)
+
+## Walk-Forward Multi-Strategy Evaluation
+
+Evaluates strategy robustness using rolling chronological windows (folds). Each fold uses a specific training period (for diagnostics) followed by a non-overlapping test period (for performance scoring).
+
+### Quick Start
+
+```powershell
+# Quick smoke run (rolling 7d train / 3d test, 5 markets/fold)
+npm run walkforward:quick
+
+# Full walk-forward analysis
+npm run walkforward:run -- --from 2025-01-01 --to 2025-02-15 --trainDays 14 --testDays 7 --stepDays 7
+
+# With carry-over bankroll across folds (default is reset per fold)
+npm run walkforward:run -- --carryBankroll --bankroll 1000
+```
+
+### CLI Arguments
+
+| Argument | Default | Description |
+|---|---|---|
+| `--from` | 30 days ago | Global start date (YYYY-MM-DD) |
+| `--to` | today | Global end date (YYYY-MM-DD) |
+| `--trainDays` | 14 | Days in training window (diagnostics only for now) |
+| `--testDays` | 7 | Days in test window (official scoring) |
+| `--stepDays` | 7 | Step to advance the fold start date |
+| `--maxFolds` | null | Optional cap on the number of folds |
+| `--carryBankroll` | false | Carry bankroll from fold I's end to fold I+1's start |
+| `--maxMarketsPerFold` | 50 | Limit markets replayed per fold test window |
+| `--include` / `--exclude` | null | Filter strategies by ID |
+
+### Behavior & Guarantees
+
+- **No Overlap Leakage:** The test window strictly follows the train window within each fold. Strategies are evaluated on the test window only.
+- **Strategy Auto-Discovery:** Automatically loads all strategy classes in `src/engines/strategies/*.js`. No manual registration required.
+- **Deterministic:** Replay seeds are calculated as `seed + foldIndex * 1000 + marketIndex`, ensuring reproducibility.
+- **Skip Empty Folds:** Properly handles periods with low market density without crashing.
+
+### Output Files
+
+Each analysis creates `logs/walkforward/<run_id>/`:
+
+- `run_config.json`: All CLI parameters used.
+- `folds.csv`: Chronological list of folds, date ranges, and status.
+- `fold_<n>_report.json`: Detailed per-fold replay metrics and market summaries.
+- `fold_<n>_leaderboard.csv`: Comparison of strategies within a specific fold.
+- `overall_strategy_summary.csv`: The key performance table across all folds.
+- `overall_strategy_summary.json`: Strategy summary in JSON format.
+- `champion_path.csv`: Tracks which strategy performed best in each chronological fold.
+
+### Interpretation
+
+- **Consistency Score:** Fraction of folds with positive ROI. High consistency (>70%) is often better than a high but volatile total ROI.
+- **Sharpe Ratio (Fold-wise):** Mean Fold ROI / StdDev Fold ROI. Measures risk-adjusted stability across time periods.
+- **Champion Path:** If the "best" strategy changes every fold, the system may lack a stable edge.
+
+### Walk-Forward Tests
+
+```powershell
+npm run test:walkforward
+```
+
 ## Safety
 
 This is not financial advice. Use at your own risk.
 
 created by @krajekis
+

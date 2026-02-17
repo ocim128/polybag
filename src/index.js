@@ -19,12 +19,64 @@ import { computeHeikenAshi, countConsecutive } from "./indicators/heikenAshi.js"
 import { detectRegime } from "./engines/regime.js";
 import { scoreDirection, applyTimeAwareness } from "./engines/probability.js";
 import { computeEdge, decide } from "./engines/edge.js";
+import { executionAwareScore } from "./engines/stat_scorer.js";
+import { loadShadowDb, shadowModeTick, appendDecisionAudit } from "./engines/shadow_mode.js";
+import { createHeartbeatMonitor } from "./engines/heartbeat_monitor.js";
 import { appendCsvRow, formatNumber, formatPct, getCandleWindowTiming, sleep } from "./utils.js";
 import { startBinanceTradeStream } from "./data/binanceWs.js";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { applyGlobalProxyFromEnv } from "./net/proxy.js";
+
+// ─── Multi-Strategy Champion-Challenger Imports ─────────────────────────
+import { strategyRegistry } from "./engines/strategy_interface.js";
+import { V1BaselineStrategy } from "./engines/strategies/v1_baseline.js";
+import { V2AggressiveStrategy } from "./engines/strategies/v2_aggressive.js";
+import { V3MomentumConfirmedStrategy } from "./engines/strategies/v3_momentum_confirmed.js";
+import { V4ContrarianReversionStrategy } from "./engines/strategies/v4_contrarian_reversion.js";
+import { initAllStrategyDbs, runAllStrategies, appendStrategyAudit } from "./engines/strategy_runner.js";
+import { generateCombinedReport } from "./engines/strategy_report.js";
+
+// ─── Shadow Mode Toggle ─────────────────────────────────────────────────
+const SHADOW_MODE = (process.env.SHADOW_MODE || "false").toLowerCase() === "true";
+if (SHADOW_MODE) console.log("\x1b[33m[SHADOW MODE ACTIVE]\x1b[0m Virtual trading enabled.\n");
+
+// ─── Strategy Registration ──────────────────────────────────────────────
+// MULTI_STRATEGY_MODE: true when ≥1 strategy is registered+enabled.
+// When on, the multi-strategy runner handles all shadow ticks and the
+// legacy shadowModeTick is skipped to prevent double-running baseline.
+let MULTI_STRATEGY_MODE = false;
+
+(function registerStrategies() {
+  const allStrategies = [
+    new V1BaselineStrategy(),
+    new V2AggressiveStrategy(),
+    new V3MomentumConfirmedStrategy(),
+    new V4ContrarianReversionStrategy()
+  ];
+  const configEnabled = new Set(CONFIG.strategies.enabled);
+  for (const s of allStrategies) {
+    strategyRegistry.register(s, configEnabled.has(s.id));
+  }
+
+  // Resolve active strategy (setActive handles fallback without throwing)
+  const resolvedActive = strategyRegistry.setActive(CONFIG.strategies.active);
+
+  // Determine multi-strategy mode
+  const enabledList = strategyRegistry.getEnabled();
+  MULTI_STRATEGY_MODE = enabledList.length > 0;
+
+  // Startup logging — show actual registered/enabled (not raw env)
+  const registeredIds = strategyRegistry.getAll().map((s) => s.id);
+  const enabledIds = enabledList.map((s) => s.id);
+  if (SHADOW_MODE) {
+    console.log(`[STRATEGIES] Registered: ${registeredIds.join(", ")}`);
+    console.log(`[STRATEGIES] Enabled:    ${enabledIds.length > 0 ? enabledIds.join(", ") : "(none)"}`);
+    console.log(`[STRATEGIES] Active:     ${resolvedActive || "(none)"}`);
+    console.log(`[STRATEGIES] Mode:       ${MULTI_STRATEGY_MODE ? "multi-strategy" : "legacy"}`);
+  }
+})();
 
 function countVwapCrosses(closes, vwapSeries, lookback) {
   if (closes.length < lookback || vwapSeries.length < lookback) return null;
@@ -210,6 +262,27 @@ function parsePriceToBeat(market) {
 
 const dumpedMarkets = new Set();
 
+// Market strike cache for restart-safe strike handling
+const STRIKE_CACHE_PATH = "./logs/market_strike_cache.json";
+
+function loadStrikeCache() {
+  try {
+    if (fs.existsSync(STRIKE_CACHE_PATH)) {
+      return JSON.parse(fs.readFileSync(STRIKE_CACHE_PATH, "utf8"));
+    }
+  } catch { /* ignore */ }
+  return {};
+}
+
+function saveStrikeCache(cache) {
+  try {
+    fs.mkdirSync("./logs", { recursive: true });
+    fs.writeFileSync(STRIKE_CACHE_PATH, JSON.stringify(cache, null, 2), "utf8");
+  } catch { /* ignore */ }
+}
+
+let strikeCache = loadStrikeCache();
+
 function safeFileSlug(x) {
   return String(x ?? "")
     .toLowerCase()
@@ -219,8 +292,14 @@ function safeFileSlug(x) {
     .slice(0, 120);
 }
 
-function extractNumericFromMarket(market) {
-  const directKeys = [
+/**
+ * Extract strike price from market object using STRICT explicit keys only.
+ * DISABLED: Recursive broad scan that could pick dynamic fields like lastTradePrice.
+ * This ensures deterministic strike per slug - same slug always gets same strike.
+ */
+function extractNumericFromMarketStrict(market) {
+  // Strict allowlist of explicit strike price keys
+  const explicitKeys = [
     "priceToBeat",
     "price_to_beat",
     "strikePrice",
@@ -235,45 +314,120 @@ function extractNumericFromMarket(market) {
     "reference_price"
   ];
 
-  for (const k of directKeys) {
+  // Only check top-level explicit keys - NO recursive scan
+  for (const k of explicitKeys) {
     const v = market?.[k];
     const n = typeof v === "string" ? Number(v) : typeof v === "number" ? v : NaN;
-    if (Number.isFinite(n)) return n;
-  }
-
-  const seen = new Set();
-  const stack = [{ obj: market, depth: 0 }];
-
-  while (stack.length) {
-    const { obj, depth } = stack.pop();
-    if (!obj || typeof obj !== "object") continue;
-    if (seen.has(obj) || depth > 6) continue;
-    seen.add(obj);
-
-    const entries = Array.isArray(obj) ? obj.entries() : Object.entries(obj);
-    for (const [key, value] of entries) {
-      const k = String(key).toLowerCase();
-      if (value && typeof value === "object") {
-        stack.push({ obj: value, depth: depth + 1 });
-        continue;
-      }
-
-      if (!/(price|strike|threshold|target|beat)/i.test(k)) continue;
-
-      const n = typeof value === "string" ? Number(value) : typeof value === "number" ? value : NaN;
-      if (!Number.isFinite(n)) continue;
-
-      if (n > 1000 && n < 2_000_000) return n;
-    }
+    if (Number.isFinite(n) && n > 1000 && n < 2_000_000) return n;
   }
 
   return null;
 }
 
-function priceToBeatFromPolymarketMarket(market) {
-  const n = extractNumericFromMarket(market);
+/**
+ * DEPRECATED: Broad recursive scan disabled to ensure strike determinism.
+ * This function could pick dynamic fields (lastTradePrice, bestBid, etc.)
+ * causing the same slug to have different strikes across ticks.
+ */
+function extractNumericFromMarket(market) {
+  // DISABLED: Always return null to prevent non-deterministic strikes
+  // Use extractNumericFromMarketStrict instead
+  return null;
+}
+
+function priceToBeatFromPolymarketMarketStrict(market) {
+  // Strict explicit field extraction only (no recursive scan)
+  const n = extractNumericFromMarketStrict(market);
   if (n !== null) return n;
+  // Fallback: parse from question text
   return parsePriceToBeat(market);
+}
+
+function priceToBeatFromPolymarketMarket(market) {
+  // Use strict version to ensure determinism
+  return priceToBeatFromPolymarketMarketStrict(market);
+}
+
+/**
+ * Get strike price for a market with DETERMINISTIC, FROZEN per-slug logic.
+ * Priority (deterministic - same slug always gets same strike):
+ * 1. Existing cached strike for slug (frozen - use this first!)
+ * 2. Binance 1m candle around market.eventStartTime (consistent with backtest)
+ * 3. Strict explicit keys only (no broad recursive scan)
+ * 4. Parse "price to beat" from question text
+ * 5. If none, return strike_unavailable
+ *
+ * @param {object} market - Polymarket market object
+ * @param {number[]} klines1m - Array of 1m candles
+ * @param {string} slug - Market slug for caching
+ * @returns {{strike: number|null, reason: string|null, source: string|null}}
+ */
+async function getStrikePrice(market, klines1m, slug) {
+  // 1. CACHED STRIKE (highest priority - ensures frozen per-slug strike)
+  // Once a strike is resolved for a slug, it NEVER changes
+  const cached = strikeCache[slug];
+  if (cached && cached.strike && Number.isFinite(cached.strike)) {
+    // Cache valid for 7 days (markets expire quickly)
+    const maxAgeMs = 7 * 24 * 60 * 60 * 1000;
+    if (Date.now() - cached.cachedAt < maxAgeMs) {
+      return { strike: cached.strike, reason: null, source: cached.source || "cached" };
+    }
+  }
+
+  // 2. Binance 1m candle at/just before market.eventStartTime
+  // Same method as backtest - ensures consistency
+  if (market?.eventStartTime) {
+    const eventStartMs = new Date(market.eventStartTime).getTime();
+    // Find candle at or just before eventStartTime (within 2 minutes tolerance)
+    const toleranceMs = 2 * 60 * 1000;
+    const targetTime = eventStartMs;
+
+    if (klines1m && klines1m.length > 0) {
+      // Find the closest candle at or before targetTime
+      let bestCandle = null;
+      let bestDiff = Infinity;
+
+      for (const k of klines1m) {
+        const candleTime = k.closeTime || k.openTime;
+        const diff = targetTime - candleTime;
+        // Candle should be at or before targetTime, within tolerance
+        if (diff >= 0 && diff <= toleranceMs && diff < bestDiff) {
+          bestDiff = diff;
+          bestCandle = k;
+        }
+      }
+
+      if (bestCandle) {
+        const binanceStrike = bestCandle.close;
+        if (Number.isFinite(binanceStrike) && binanceStrike > 1000) {
+          // Cache and freeze this strike
+          strikeCache[slug] = { strike: binanceStrike, source: "binance_1m", cachedAt: Date.now() };
+          saveStrikeCache(strikeCache);
+          return { strike: binanceStrike, reason: null, source: "binance_1m" };
+        }
+      }
+    }
+  }
+
+  // 3. Strict explicit market fields (no recursive scan)
+  const explicitStrike = priceToBeatFromPolymarketMarketStrict(market);
+  if (explicitStrike !== null) {
+    // Cache and freeze this strike
+    strikeCache[slug] = { strike: explicitStrike, source: "explicit", cachedAt: Date.now() };
+    saveStrikeCache(strikeCache);
+    return { strike: explicitStrike, reason: null, source: "explicit" };
+  }
+
+  // 4. Parse from question text
+  const parsedStrike = parsePriceToBeat(market);
+  if (parsedStrike !== null) {
+    strikeCache[slug] = { strike: parsedStrike, source: "parsed_text", cachedAt: Date.now() };
+    saveStrikeCache(strikeCache);
+    return { strike: parsedStrike, reason: null, source: "parsed_text" };
+  }
+
+  // 5. No strike available
+  return { strike: null, reason: "strike_unavailable", source: null };
 }
 
 const marketCache = {
@@ -396,13 +550,36 @@ async function fetchPolymarketSnapshot() {
 }
 
 async function main() {
-  const binanceStream = startBinanceTradeStream({ symbol: CONFIG.symbol });
+  const binanceStream = startBinanceTradeStream({
+    symbol: CONFIG.symbol,
+    onUpdate: ({ price, ts }) => {
+      binanceTickBuffer.push({ price, ts });
+      while (binanceTickBuffer.length > TICK_BUFFER_MAX) binanceTickBuffer.shift();
+    }
+  });
   const polymarketLiveStream = startPolymarketChainlinkPriceStream({});
   const chainlinkStream = startChainlinkPriceStream({});
 
   let prevSpotPrice = null;
   let prevCurrentPrice = null;
   let priceToBeatState = { slug: null, value: null, setAtMs: null };
+
+  // ─── Shadow Mode State ──────────────────────────────────────────────
+  const shadowDb = SHADOW_MODE ? loadShadowDb() : null;
+
+  // ─── Multi-Strategy State ─────────────────────────────────────────────
+  const strategyDbs = SHADOW_MODE ? initAllStrategyDbs() : null;
+  let strategyReportCycleCount = 0;
+  const heartbeat = createHeartbeatMonitor();
+
+  // Binance tick ring buffer (30s of ticks for lag detection)
+  const TICK_BUFFER_MAX = 3000; // ~30s at ~100 ticks/sec
+  const binanceTickBuffer = [];
+
+  // Polymarket book state tracker (for stale book detection)
+  let prevPolyMidPrice = null;
+  let prevOrderbookState = null;
+
 
   const header = [
     "timestamp",
@@ -580,21 +757,20 @@ async function main() {
       const spotPrice = wsPrice ?? lastPrice;
       const currentPrice = chainlink?.price ?? null;
       const marketSlug = poly.ok ? String(poly.market?.slug ?? "") : "";
-      const marketStartMs = poly.ok && poly.market?.eventStartTime ? new Date(poly.market.eventStartTime).getTime() : null;
 
-      if (marketSlug && priceToBeatState.slug !== marketSlug) {
-        priceToBeatState = { slug: marketSlug, value: null, setAtMs: null };
+      // Restart-safe strike price handling
+      let priceToBeat = null;
+      let strikeReason = null;
+
+      if (poly.ok && poly.market && marketSlug) {
+        // Use the new restart-safe getStrikePrice function
+        // klines1m is available from earlier in the loop
+        const strikeResult = await getStrikePrice(poly.market, klines1m, marketSlug);
+        priceToBeat = strikeResult.strike;
+        strikeReason = strikeResult.reason;
       }
 
-      if (priceToBeatState.slug && priceToBeatState.value === null && currentPrice !== null) {
-        const nowMs = Date.now();
-        const okToLatch = marketStartMs === null ? true : nowMs >= marketStartMs;
-        if (okToLatch) {
-          priceToBeatState = { slug: priceToBeatState.slug, value: Number(currentPrice), setAtMs: nowMs };
-        }
-      }
-
-      const priceToBeat = priceToBeatState.slug === marketSlug ? priceToBeatState.value : null;
+      // Legacy state tracking (for display purposes only - not used for actual strike)
       const currentPriceBaseLine = colorPriceLine({
         label: "CURRENT PRICE",
         price: currentPrice,
@@ -667,7 +843,7 @@ async function main() {
               : ANSI.reset)
         : ANSI.reset;
 
-      const lines = [
+      let lines = [
         titleLine,
         marketLine,
         kv("Time left:", `${timeColor}${fmtTimeLeft(timeLeftMin)}${ANSI.reset}`),
@@ -697,9 +873,253 @@ async function main() {
         "",
         kv("ET | Session:", `${ANSI.white}${fmtEtTime(new Date())}${ANSI.reset} | ${ANSI.white}${getBtcSession(new Date())}${ANSI.reset}`),
         "",
-        sepLine(),
-        centerText(`${ANSI.dim}${ANSI.gray}created by @krajekis${ANSI.reset}`, screenWidth())
-      ].filter((x) => x !== null);
+        sepLine()
+      ];
+
+      // ─── Execution-Aware Scorer + Shadow Mode ────────────────────────
+      const hbCheck = heartbeat.check(binanceStream.getLast());
+      let shadowLine = null;
+
+      if (SHADOW_MODE || true) { // Always compute scorer for audit, shadow mode controls virtual trades
+        // Build poly book state for lag detection
+        const currentPolyMid = poly.ok && poly.orderbook?.up
+          ? ((poly.orderbook.up.bestBid ?? 0) + (poly.orderbook.up.bestAsk ?? 0)) / 2
+          : null;
+        const polyBookState = {
+          prevMidPrice: prevPolyMidPrice,
+          currentMidPrice: currentPolyMid
+        };
+
+        // ─── Build shared market snapshot for all strategies ────────────
+        const marketSnapshot = {
+          currentPrice: spotPrice ?? lastPrice,
+          strikePrice: priceToBeat,
+          minutesLeft: timeLeftMin,
+          candles1m: klines1m,
+          marketUp: marketUp,
+          marketDown: marketDown,
+          orderbook: poly.ok ? poly.orderbook : null,
+          prevOrderbook: prevOrderbookState,
+          binanceTicks: binanceTickBuffer.slice(-300),
+          polyBookState,
+          bankroll: shadowDb?.bankroll ?? 1000,
+          // Include context for friction computation alignment
+          _context: {
+            marketSlug: poly.ok ? String(poly.market?.slug ?? "") : "unknown"
+          }
+        };
+
+        // ─── Invalid odds guardrail ────────────────────────────────────────
+        // Validate marketUp/marketDown before passing to scorer
+        let statScore = null;
+        const invalidOdds = (
+          marketUp === null || marketDown === null ||
+          !Number.isFinite(marketUp) || !Number.isFinite(marketDown) ||
+          marketUp < 0.001 || marketUp > 0.999 ||
+          marketDown < 0.001 || marketDown > 0.999
+        );
+        // Additional sum sanity check
+        let sumOutOfRange = false;
+        if (marketUp !== null && marketDown !== null && Number.isFinite(marketUp) && Number.isFinite(marketDown)) {
+          const sum = marketUp + marketDown;
+          if (!Number.isFinite(sum) || sum < 0.85 || sum > 1.15) {
+            sumOutOfRange = true;
+          }
+        }
+        if (invalidOdds || sumOutOfRange) {
+          // Create a synthetic NO_TRADE score with clear reason
+          statScore = {
+            action: "NO_TRADE",
+            reason: "invalid_market_odds_snapshot",
+            side: null,
+            volatility: { sigma: 0, regime: "UNKNOWN", sigmaWindow: 30 },
+            fairValue: { fairUp: 0.5, fairDown: 0.5 },
+            mispricing: { side: null, rawEdge: 0, netEdge: 0, slippage: 0, friction: 0, tradeable: false },
+            lagArb: { isStale: false },
+            strikeZone: { inStrikeZone: false, distToStrikePct: 0 },
+            bookImbalance: { upImbalance: 0.5, downImbalance: 0.5, combinedImbalance: 0, signal: "NEUTRAL" },
+            divergence: { isDivergent: false },
+            gammaZone: { highGammaRisk: false, adjustedTradeable: true },
+            toxic: { isToxic: false, upToxic: { toxic: false, reason: null }, downToxic: { toxic: false, reason: null } },
+            sizing: { kellyFraction: 0, betSize: 0, ev: 0 },
+            inputs: {
+              currentPrice: spotPrice ?? lastPrice,
+              strikePrice: priceToBeat,
+              minutesLeft: timeLeftMin,
+              marketUp: marketUp,
+              marketDown: marketDown,
+              volRegime: "UNKNOWN",
+              sigma: 0
+            }
+          };
+        } else {
+          // Normal path - compute score
+          statScore = executionAwareScore(marketSnapshot);
+        }
+
+        // Override LAG_ARB if heartbeat says our feed is lagging
+        if (statScore.action === "LAG_ARB_ENTRY" && !hbCheck.healthy) {
+          statScore.action = "NO_TRADE";
+          statScore.reason = `heartbeat_cooldown_${hbCheck.cooldownRemainingMs}ms`;
+        }
+
+        // ─── Shadow / Multi-Strategy tick ────────────────────────────
+        if (SHADOW_MODE && shadowDb) {
+          const shadowCtx = {
+            marketSlug: poly.ok ? String(poly.market?.slug ?? "") : "unknown",
+            settlementMs: settlementMs,
+            currentPrice: spotPrice ?? lastPrice,
+            strikePrice: priceToBeat,
+            heartbeatLatencyMs: hbCheck.latencyMs,
+            heartbeatHealthy: hbCheck.healthy
+          };
+
+          if (MULTI_STRATEGY_MODE && strategyDbs && strategyDbs.size > 0) {
+            // ─── Multi-Strategy Runner (skips legacy to avoid double-run) ─
+            const stratCtx = {
+              marketSlug: shadowCtx.marketSlug,
+              settlementMs: settlementMs,
+              currentPrice: spotPrice ?? lastPrice,
+              strikePrice: priceToBeat,
+              heartbeatLatencyMs: hbCheck.latencyMs,
+              heartbeatHealthy: hbCheck.healthy
+            };
+
+            // Skip strategy evaluation if invalid odds guardrail triggered
+            if (statScore && statScore.action === "NO_TRADE" && statScore.reason === "invalid_market_odds_snapshot") {
+              // All strategies get NO_TRADE due to invalid market odds - write audit entries for each
+              if (MULTI_STRATEGY_MODE && strategyDbs && strategyDbs.size > 0) {
+                for (const [sid, db] of strategyDbs) {
+                  // Build a minimal scoreResult for audit
+                  const invalidScoreResult = {
+                    action: "NO_TRADE",
+                    reason: "invalid_market_odds_snapshot",
+                    side: null,
+                    volatility: { sigma: 0, regime: "UNKNOWN", sigmaWindow: 30 },
+                    fairValue: { fairUp: 0.5, fairDown: 0.5 },
+                    mispricing: { side: null, rawEdge: 0, netEdge: 0, slippage: 0, friction: 0, tradeable: false },
+                    lagArb: { isStale: false },
+                    strikeZone: { inStrikeZone: false, distToStrikePct: 0 },
+                    bookImbalance: { upImbalance: 0.5, downImbalance: 0.5, combinedImbalance: 0, signal: "NEUTRAL" },
+                    divergence: { isDivergent: false },
+                    gammaZone: { highGammaRisk: false, adjustedTradeable: true },
+                    toxic: { isToxic: false, upToxic: { toxic: false, reason: null }, downToxic: { toxic: false, reason: null } },
+                    sizing: { kellyFraction: 0, betSize: 0, ev: 0 },
+                    inputs: {
+                      currentPrice: spotPrice ?? lastPrice,
+                      strikePrice: priceToBeat,
+                      minutesLeft: timeLeftMin,
+                      marketUp: marketUp,
+                      marketDown: marketDown,
+                      volRegime: "UNKNOWN",
+                      sigma: 0
+                    }
+                  };
+                  // Write audit entry for this strategy
+                  appendStrategyAudit(sid, invalidScoreResult, {
+                    marketSlug: poly.ok ? String(poly.market?.slug ?? "") : "unknown",
+                    heartbeatLatencyMs: hbCheck.latencyMs,
+                    heartbeatHealthy: hbCheck.healthy
+                  }, db);
+                }
+              }
+              shadowLine = `${ANSI.yellow}[Invalid Market Odds]${ANSI.reset} Skipped all strategy signals`;
+            } else {
+              const { results: stratResults, decisions: metaDecisions } = await runAllStrategies(
+                strategyDbs, marketSnapshot, stratCtx,
+                spotPrice ?? lastPrice, hbCheck
+              );
+
+              // Show active strategy's summary
+              const activeId = strategyRegistry.getActiveId();
+              if (activeId && stratResults.has(activeId)) {
+                shadowLine = stratResults.get(activeId).tickResult.summary;
+              }
+
+              // Build multi-strategy lines for display
+              const stratLines = [];
+
+              // Format Meta Decisions Summary
+              const blocked = [];
+              const approved = [];
+
+              if (metaDecisions && metaDecisions.size > 0) {
+                for (const [sid, dec] of metaDecisions) {
+                  if (dec.action === "META_BLOCK") {
+                    blocked.push(`${ANSI.red}${sid} (${dec.reason})${ANSI.reset}`);
+                  } else if (dec.original.action === "ENTER" || dec.original.action === "LAG_ARB_ENTRY") {
+                    approved.push(`${ANSI.green}${sid}${ANSI.reset}`);
+                  }
+                }
+              }
+
+              if (blocked.length > 0) {
+                stratLines.push(`${ANSI.yellow}[Meta Blocked]${ANSI.reset} ${blocked.join(", ")}`);
+              }
+              if (approved.length > 0) {
+                // Optional: show approved? Strategy line usually shows if it traded.
+                // let's show approvals too for clarity if requested
+                // stratLines.push(`${ANSI.dim}[Meta Approved] ${approved.join(", ")}${ANSI.reset}`);
+              }
+
+              // Append strategy lines
+              for (const [sid, result] of stratResults) {
+                if (sid !== activeId) {
+                  stratLines.push(`  ${ANSI.gray}${result.tickResult.summary}${ANSI.reset}`);
+                }
+              }
+
+              if (stratLines.length > 0) {
+                shadowLine += "\n" + stratLines.join("\n");
+              }
+
+              // Generate combined report periodically
+              strategyReportCycleCount++;
+              const reportInterval = CONFIG.strategies.reportEveryN;
+              if (reportInterval === 0 || (reportInterval > 0 && strategyReportCycleCount % reportInterval === 0)) {
+                try { generateCombinedReport(strategyDbs); } catch { /* silent */ }
+              }
+            }
+          } else {
+            // ─── Legacy single-strategy path (backward compatible) ────
+            const shadowResult = shadowModeTick(shadowDb, statScore, shadowCtx, spotPrice ?? lastPrice);
+            shadowLine = shadowResult.summary;
+          }
+        } else {
+          // Even without shadow mode, log audit for analysis
+          appendDecisionAudit(statScore, {
+            marketSlug: poly.ok ? String(poly.market?.slug ?? "") : "unknown",
+            heartbeatLatencyMs: hbCheck.latencyMs,
+            heartbeatHealthy: hbCheck.healthy
+          });
+        }
+
+        // Update trackers
+        prevPolyMidPrice = currentPolyMid;
+        prevOrderbookState = poly.ok ? poly.orderbook : null;
+      }
+
+      // ─── Heartbeat status line ────────────────────────────────────────
+      const hbStats = heartbeat.stats();
+      const hbColor = hbCheck.healthy ? ANSI.green : ANSI.red;
+      const hbText = hbCheck.latencyMs !== null
+        ? `${hbColor}${hbCheck.latencyMs}ms${ANSI.reset} (avg: ${hbStats.avgMs}ms)`
+        : `${ANSI.gray}---${ANSI.reset}`;
+      const hbLine = kv("Heartbeat:", hbCheck.inCooldown
+        ? `${ANSI.red}COOLDOWN ${Math.ceil(hbCheck.cooldownRemainingMs / 1000)}s${ANSI.reset}`
+        : hbText);
+      lines.push(hbLine);
+
+      // ─── Shadow mode line ────────────────────────────────────────────
+      if (shadowLine) {
+        lines.push("");
+        lines.push(sepLine());
+        lines.push(shadowLine);
+      }
+
+      lines.push("");
+      lines.push(centerText(`${ANSI.dim}${ANSI.gray}created by @krajekis${ANSI.reset}`, screenWidth()));
+      lines = lines.filter((x) => x !== null);
 
       renderScreen(lines.join("\n") + "\n");
 
