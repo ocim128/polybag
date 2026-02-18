@@ -1,83 +1,18 @@
-import fs from "node:fs";
-import path from "node:path";
-
-export function clamp(x, min, max) {
-  return Math.max(min, Math.min(max, x));
-}
-
-export function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export function formatNumber(x, digits = 0) {
-  if (x === null || x === undefined || Number.isNaN(x)) return "-";
-  return new Intl.NumberFormat("en-US", {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits
-  }).format(x);
-}
-
-export function formatPct(x, digits = 2) {
-  if (x === null || x === undefined || Number.isNaN(x)) return "-";
-  return `${(x * 100).toFixed(digits)}%`;
-}
-
-export function getCandleWindowTiming(windowMinutes) {
-  const nowMs = Date.now();
-  const windowMs = windowMinutes * 60_000;
-  const startMs = Math.floor(nowMs / windowMs) * windowMs;
-  const endMs = startMs + windowMs;
-  const elapsedMs = nowMs - startMs;
-  const remainingMs = endMs - nowMs;
-  return {
-    startMs,
-    endMs,
-    elapsedMs,
-    remainingMs,
-    elapsedMinutes: elapsedMs / 60_000,
-    remainingMinutes: remainingMs / 60_000
-  };
-}
-
-export function ensureDir(dirPath) {
-  fs.mkdirSync(dirPath, { recursive: true });
-}
-
-export function appendCsvRow(filePath, header, row) {
-  ensureDir(path.dirname(filePath));
-  const exists = fs.existsSync(filePath);
-  const line = row
-    .map((v) => {
-      if (v === null || v === undefined) return "";
-      const s = String(v);
-      if (s.includes(",") || s.includes("\n") || s.includes('"')) {
-        return `"${s.replaceAll('"', '""')}"`;
-      }
-      return s;
-    })
-    .join(",");
-
-  if (!exists) {
-    fs.writeFileSync(filePath, `${header.join(",")}\n${line}\n`, "utf8");
-    return;
-  }
-
-  fs.appendFileSync(filePath, `${line}\n`, "utf8");
-}
-
 /**
- * Compute max drawdown from a series of bankroll values.
- * @param {number[]} bankrollSeries
- * @returns {number} – max drawdown as a fraction (0..1)
+ * @deprecated Temporary bridge file for incremental TypeScript migration.
+ * This file re-exports from the compiled TypeScript output.
+ *
+ * TODO: Remove this file once all consumers import directly from '../utils.ts'
+ * or the build pipeline handles TypeScript imports natively.
  */
-export function computeMaxDrawdown(bankrollSeries) {
-  if (!bankrollSeries || bankrollSeries.length < 2) return 0;
-  let peak = bankrollSeries[0];
-  let maxDd = 0;
-  for (const b of bankrollSeries) {
-    if (b > peak) peak = b;
-    const dd = peak > 0 ? (peak - b) / peak : 0;
-    if (dd > maxDd) maxDd = dd;
-  }
-  return maxDd;
-}
+
+export {
+  clamp,
+  sleep,
+  formatNumber,
+  formatPct,
+  getCandleWindowTiming,
+  ensureDir,
+  appendCsvRow,
+  computeMaxDrawdown
+} from "../dist/utils.js";

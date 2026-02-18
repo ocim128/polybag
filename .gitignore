@@ -1,5 +1,8 @@
 node_modules/
 logs/
+dist/
+dist-tools/
+ui/dist/
 .env
 .env.*
 .DS_Store
